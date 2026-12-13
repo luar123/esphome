@@ -18,9 +18,15 @@ class LightTraits;
  *
  * Light state changes are tracked using a bitfield flags_ to minimize memory usage.
  * Each possible light property has a flag indicating whether it has been set.
- * This design keeps LightCall at ~56 bytes to minimize heap fragmentation on
+ * This design keeps LightCall at ~60 bytes to minimize heap fragmentation on
  * ESP8266 and other memory-constrained devices.
  */
+
+// Caller IDs
+#ifdef USE_LIGHT_CALLER_ID
+static constexpr uint8_t ZIGBEE_CALLER_ID = 1;
+#endif
+
 class LightCall {
  public:
   explicit LightCall(LightState *parent) : parent_(parent) {}
@@ -146,6 +152,13 @@ class LightCall {
   LightCall &set_publish(bool publish);
   /// Set whether this light call should trigger a save state to recover them at startup..
   LightCall &set_save(bool save);
+#ifdef USE_LIGHT_CALLER_ID
+  /// Set the caller ID carried with the resulting light values.
+  LightCall &set_caller_id(uint8_t caller_id) {
+    this->caller_id_ = caller_id;
+    return *this;
+  }
+#endif
 
   // Getter methods to check if values are set
   bool has_state() const { return (flags_ & FLAG_HAS_STATE) != 0; }
@@ -244,6 +257,9 @@ class LightCall {
   uint32_t transition_length_;
   uint32_t flash_length_;
   uint32_t effect_;
+#ifdef USE_LIGHT_CALLER_ID
+  uint8_t caller_id_{0};
+#endif
   ESPHOME_LIGHT_UNIT_FIELDS_UNION();
   float color_temperature_;
 
