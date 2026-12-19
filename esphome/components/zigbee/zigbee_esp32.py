@@ -3,6 +3,8 @@ import logging
 import re
 from typing import Any
 
+import voluptuous
+
 from esphome import automation
 import esphome.codegen as cg
 from esphome.components.const import (
@@ -43,7 +45,7 @@ from esphome.const import (
     DEVICE_CLASS_OUTLET,
     DEVICE_CLASS_VOLTAGE,
 )
-from esphome.core import CORE
+from esphome.core import CORE, EsphomeError, Lambda
 from esphome.coroutine import CoroPriority, coroutine_with_priority
 from esphome.cpp_generator import MockObj
 import esphome.final_validate as fv
@@ -118,7 +120,7 @@ def get_c_type(attr_type: str) -> Any | None:
     if attr_type == "DOUBLE":
         return cg.double
     if "STRING" in attr_type:
-        return cg.std_string
+        return cg.const_char_ptr
     test = re.match(r"^(DATA|UINT|MAP|ENUM)(\d{1,2})$", attr_type)
     if test:
         return getattr(cg, "uint" + get_c_size(test.group(2), [8, 16, 32, 64]))
@@ -223,7 +225,6 @@ def setup_attributes(config: ConfigType, clusters: list[dict[str, Any]]) -> None
                     config[CONF_NAME].encode("ascii", "ignore").decode()
                 )  # or use unidecode
                 attr[CONF_VALUE] = str(name)
-                attr[CONF_MAX_LENGTH] = len(str(name))
             if attr.get(CONNECT):  # connect device
                 if (report := config.get(CONF_REPORT, "default")) not in (
                     "default",
@@ -453,13 +454,25 @@ def _validate_custom_attribute(config):
             config[CONF_ACCESS] = (
                 ATTR_ACCESS[config[CONF_ACCESS]] | ATTR_ACCESS["REPORT"]
             )
-        else:
+        elif CONF_ID not in config:
             raise cv.Invalid(
-                f"{CONF_REPORT} can only be used together with {CONF_ACCESS}",
+                f"{CONF_REPORT} can only be used together with {CONF_ACCESS} or {CONF_ID}",
                 path=[CONF_REPORT],
             )
-
-    # Set CONF_MAX_LENGTH to string length
+    if (length := config.get(CONF_MAX_LENGTH)) and config[CONF_TYPE] != "STRING":
+        raise cv.Invalid(
+            f"{CONF_MAX_LENGTH} can only be used together with type 'string'",
+            path=[CONF_MAX_LENGTH],
+        )
+    if (
+        length
+        and (value := config.get(CONF_VALUE))
+        and (len(value.encode("utf-8")) > length)
+    ):
+        raise cv.Invalid(
+            f"'{value}' does not fit in string length '{length}' defined by {CONF_MAX_LENGTH}",
+            path=[CONF_MAX_LENGTH],
+        )
     if config[CONF_TYPE] == "STRING":
         length = len(config[CONF_VALUE].encode("utf-8"))
         if length > 254:
@@ -467,18 +480,18 @@ def _validate_custom_attribute(config):
                 "String attributes must not exceed 254 UTF-8 bytes",
                 path=[CONF_VALUE],
             )
-        config[CONF_MAX_LENGTH] = length
-
     return config
 
 
 _ESP32_ATTRIBUTE_SCHEMA = cv.Schema(
     {
+        cv.Optional(CONF_ID): cv.declare_id(ZigbeeAttribute),
         cv.Required(CONF_ATTRIBUTE_ID): cv.uint16_t,
         cv.Required(CONF_TYPE): cv.enum(ATTR_TYPE, upper=True),
         cv.Optional(CONF_ACCESS): cv.enum(ATTR_ACCESS, upper=True),
         cv.Optional(CONF_VALUE): cv.valid,
         cv.Optional(CONF_REPORT): cv.enum(REPORT, lower=True),
+        cv.Optional(CONF_MAX_LENGTH): cv.int_range(1, 254),
     }
 )
 
@@ -564,7 +577,6 @@ async def attributes_to_code(
                     CLUSTER_ID.get(cl[CONF_CLUSTER_ID], cl[CONF_CLUSTER_ID]),
                     CLUSTER_ROLE[cl[CONF_ROLE]],
                     attr[CONF_ATTRIBUTE_ID],
-                    attr.get(CONF_MAX_LENGTH, 0),
                     ATTR_TYPE[attr[CONF_TYPE]],
                     attr.get(CONF_ACCESS, 0),
                     attr[CONF_VALUE],
@@ -580,7 +592,7 @@ async def attributes_to_code(
             attr[CONF_ATTRIBUTE_ID],
             ATTR_TYPE[attr[CONF_TYPE]],
             attr.get(CONF_SCALE, 1),
-            attr.get(CONF_MAX_LENGTH, 0),
+            attr.get(CONF_MAX_LENGTH, 254),
         )
         await cg.register_component(attr_var, attr)
 
@@ -690,6 +702,17 @@ async def add_light(entity: cg.MockObj, config: ConfigType) -> None:
     """Placeholder: lights are not exposed over Zigbee yet."""
 
 
+def find_attr(id):
+    zb_data = CORE.data.get(KEY_ZIGBEE, {})
+    ep_dict: dict[int, dict] = zb_data.get(KEY_ZIGBEE_EP, {})
+    for ep in ep_dict.values():
+        for cl in ep.get(CONF_CLUSTERS, []):
+            for attr in cl.get(CONF_ATTRIBUTES, []):
+                if attr.get(CONF_ID) == id:
+                    return attr
+    raise EsphomeError(f"Zigbee: Cannot find attribute {id}.")
+
+
 ZIGBEE_ACTION_SCHEMA_ESP32 = automation.maybe_simple_id(
     cv.All(
         cv.Schema(
@@ -706,3 +729,52 @@ automation.register_apply_action(
     ZIGBEE_ACTION_SCHEMA_ESP32,
     automation.ApplyCall("report()"),
 )
+
+ZIGBEE_ATTRIBUTE_ACTION_SCHEMA = cv.Schema(
+    {
+        cv.Required(CONF_ID): cv.use_id(ZigbeeAttribute),
+    }
+)
+
+ZIGBEE_SET_ATTR_SCHEMA = cv.All(
+    automation.maybe_simple_id(
+        ZIGBEE_ATTRIBUTE_ACTION_SCHEMA.extend(
+            cv.Schema(
+                {
+                    cv.Required(CONF_VALUE): cv.templatable(cv.valid),
+                }
+            ),
+        )
+    ),
+)
+
+
+@automation.register_action(
+    "zigbee.setAttr", automation.ApplyAction, ZIGBEE_SET_ATTR_SCHEMA, synchronous=True
+)
+async def zigbee_set_attr_to_code(config, action_id, template_arg, args):
+    attr = find_attr(config[CONF_ID])
+    attr_type = attr[CONF_TYPE]
+    parent = automation.parent_ref(await cg.get_variable(config[CONF_ID]))
+    value = config[CONF_VALUE]
+    c_type = get_c_type(attr_type)
+    if isinstance(value, Lambda):
+        value = await automation.call_user_lambda(value, args, c_type)
+    else:
+        try:
+            value = get_cv_by_type(attr_type)(value)
+            if attr_type == "STRING":
+                if (length := len(value.encode("utf-8"))) > 254:
+                    raise cv.Invalid(
+                        "String attributes must not exceed 254 UTF-8 bytes",
+                        path=[CONF_VALUE],
+                    )
+                if length > (max_len := attr.get(CONF_MAX_LENGTH, 254)):
+                    raise cv.Invalid(
+                        f"'{value}' does not fit in string length '{max_len}' defined by {CONF_MAX_LENGTH}",
+                        path=[CONF_VALUE],
+                    )
+        except voluptuous.error.Invalid as e:
+            raise EsphomeError(e) from e
+    text = str(cg.statement(parent.set_attr(cg.TemplateArguments(c_type), value)))
+    return automation.apply_statements_action(action_id, template_arg, args, [text])
